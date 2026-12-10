@@ -242,7 +242,8 @@ Path Type: min
 
 ## 7. Step 6: WNS vs TNS
 
-<img src="Step6_Answer.jpeg" width="500">
+<!-- Upload the hand-written answer as Step6_Answer.jpeg, then remove the two comment markers around the next line -->
+<!-- <img src="Step6_Answer.jpeg" width="500"> -->
 
 At ff_100C_1v95:
 
@@ -270,4 +271,239 @@ At ff_100C_1v95 the hand prediction (setup -6.8155 ns, hold +0.1010 ns) matched 
 - OpenSTA 2.3.1 (a May 2022 version) was used, because newer versions do not build on this Ubuntu 18.04 VM. Yosys is version 0.7.
 - Yosys 0.7 cannot parse `avsddac.lib`, so for synthesis only the DAC is replaced by a black-box stub (`avsddac_blackbox.v`). The simulation still uses the real `avsddac.v` model.
 - OpenSTA 2.3.1 rejects `//` comment lines in `avsdpll.lib`. A cleaned copy was made with those commented-out lines removed (`sed -i '/^[[:space:]]*\/\//d'`). The original file is untouched.
-- Each corner is run in a fresh `sta` process
+- Each corner is run in a fresh `sta` process so libraries cannot mix between corners.
+- Synthesis used the `tt_025C_1v80` library shipped in the repo. The STA corners use 13 libraries from one PDK source. The PDK `tt_025C_1v80` file differs from the repo one (`default_fanout_load` 1.0 vs 0.0, and wire-load tables present), so the tt row here (-9.9146 ns) is different from a quick early test with the repo library (-8.70 ns). All 13 corners use the same source, so they can be compared with each other.
+
+---
+
+## 10. Code
+
+All scripts shown below are also stored as files in this repository (click to open):
+
+| Purpose | File |
+|---|---|
+| Yosys synthesis script | [yosys_synth.ys](yosys_synth.ys) |
+| DAC black-box stub for Yosys | [avsddac_blackbox.v](avsddac_blackbox.v) |
+| SDC, reference (10 ns) | [ref_period10.sdc](ref_period10.sdc) |
+| SDC, mine (8.25 ns, uncertainty 0.40 / 0.10) | [my_period8p25.sdc](my_period8p25.sdc) |
+| STA Tcl, one corner | [run_sta_corner.tcl](run_sta_corner.tcl) |
+| STA loop over the 13 corners | [run_all_corners.sh](run_all_corners.sh) |
+| Step 5 deep-dive Tcl | [step5_deepdive.tcl](step5_deepdive.tcl) |
+| Failing-endpoint count Tcl | [count_fail.tcl](count_fail.tcl) |
+| Plotting script | [plot_graphs.py](plot_graphs.py) |
+| Cleaned PLL library for OpenSTA 2.3.1 | [avsdpll.lib](avsdpll.lib) |
+| Reference results (CSV) | [ref_summary.csv](ref_summary.csv) |
+| My results (CSV) | [mine_summary.csv](mine_summary.csv) |
+
+The same code is also shown inline below (click to expand).
+
+<details>
+<summary>Yosys: <code>yosys_synth.ys</code> (run from the <code>src</code> folder: <code>yosys -s script/yosys_synth.ys</code>)</summary>
+
+```tcl
+read_verilog ./module/vsdbabysoc.v
+read_verilog -I./include ../output/compiled_tlv/rvmyth.v
+read_verilog -I./include ./module/clk_gate.v
+read_liberty -lib ./lib/avsdpll.lib
+read_verilog ./module/avsddac_blackbox.v
+read_liberty -lib ./lib/sky130_fd_sc_hd__tt_025C_1v80.lib
+synth -top vsdbabysoc
+dfflibmap -liberty ./lib/sky130_fd_sc_hd__tt_025C_1v80.lib
+opt
+abc -liberty ./lib/sky130_fd_sc_hd__tt_025C_1v80.lib -script +strash;scorr;ifraig;retime;{D};strash;dch,-f;map,-M,1,{D}
+flatten
+setundef -zero
+clean -purge
+rename -enumerate
+stat
+write_verilog -noattr ../output/synth/vsdbabysoc.synth.v
+```
+</details>
+
+<details>
+<summary>Black-box stub for the DAC (<code>avsddac_blackbox.v</code>)</summary>
+
+```verilog
+(* blackbox *)
+module avsddac (OUT, D, VREFH, VREFL);
+  output OUT;
+  input [9:0] D;
+  input VREFH;
+  input VREFL;
+endmodule
+```
+</details>
+
+<details>
+<summary>Simulation commands (pre-synthesis and post-synthesis)</summary>
+
+```bash
+# pre-synthesis (RTL)
+mkdir -p output/pre_synth_sim
+iverilog -o output/pre_synth_sim/pre_synth_sim.out -DPRE_SYNTH_SIM \
+  -I src/include -I src/module src/module/testbench.v
+cd output/pre_synth_sim && vvp pre_synth_sim.out && cd ../..
+
+# post-synthesis (GLS)
+mkdir -p output/post_synth_sim
+iverilog -o output/post_synth_sim/post_synth_sim.out \
+  -DPOST_SYNTH_SIM -DFUNCTIONAL -DUNIT_DELAY=#1 \
+  src/module/testbench.v \
+  -I src/include -I src/module -I src/gls_model -I output/synth
+cd output/post_synth_sim && vvp post_synth_sim.out
+```
+In GTKWave: Time, Move To Time, `17120 ns`; right-click `RV_TO_DAC` and choose Data Format, Decimal.
+</details>
+
+<details>
+<summary>SDC files</summary>
+
+`ref_period10.sdc`
+```tcl
+set_units -time ns
+create_clock [get_pins {pll/CLK}] -name clk -period 10
+```
+
+`my_period8p25.sdc`
+```tcl
+set_units -time ns
+create_clock [get_pins {pll/CLK}] -name clk -period 8.25
+set_clock_uncertainty -setup 0.40 [get_clocks clk]
+set_clock_uncertainty -hold 0.10 [get_clocks clk]
+```
+</details>
+
+<details>
+<summary>STA Tcl: one corner (<code>run_sta_corner.tcl</code>)</summary>
+
+```tcl
+set corner $::env(CORNER)
+set sdc    $::env(SDC)
+read_liberty timing_libs/sky130_fd_sc_hd__${corner}.lib
+read_liberty sta_libs/avsdpll.lib
+read_liberty sta_libs/avsddac.lib
+read_verilog output/synth/vsdbabysoc.synth.v
+link_design vsdbabysoc
+read_sdc $sdc
+puts "== CORNER $corner =="
+puts "-- worst setup"
+report_worst_slack -max -digits 4
+puts "-- worst hold"
+report_worst_slack -min -digits 4
+puts "-- wns"
+report_wns -digits 4
+puts "-- tns"
+report_tns -digits 4
+report_checks -path_delay min_max -fields {nets cap slew input_pins fanout} -digits 4
+```
+</details>
+
+<details>
+<summary>STA loop over the 13 corners (<code>run_all_corners.sh</code>)</summary>
+
+```bash
+#!/bin/bash
+# usage: ./run_all_corners.sh <tag> <sdc file>
+TAG=$1
+SDC=$2
+OUT=sta_output/$TAG
+mkdir -p $OUT
+echo "corner,worst_setup,worst_hold,wns,tns" > $OUT/summary.csv
+for c in tt_025C_1v80 ff_100C_1v65 ff_100C_1v95 ff_n40C_1v56 ff_n40C_1v65 ff_n40C_1v76 \
+         ss_100C_1v40 ss_100C_1v60 ss_n40C_1v28 ss_n40C_1v35 ss_n40C_1v40 ss_n40C_1v44 ss_n40C_1v76; do
+  echo "running $c ..."
+  CORNER=$c SDC=$SDC sta -exit run_sta_corner.tcl > $OUT/$c.log 2>&1
+  setup=$(grep -A1 -e '-- worst setup' $OUT/$c.log | tail -1 | awk '{print $3}')
+  hold=$(grep -A1 -e '-- worst hold'  $OUT/$c.log | tail -1 | awk '{print $3}')
+  wns=$(grep -A1 -e '-- wns' $OUT/$c.log | tail -1 | awk '{print $2}')
+  tns=$(grep -A1 -e '-- tns' $OUT/$c.log | tail -1 | awk '{print $2}')
+  echo "$c,$setup,$hold,$wns,$tns" >> $OUT/summary.csv
+done
+cat $OUT/summary.csv
+```
+Run: `./run_all_corners.sh ref src/sdc/ref_period10.sdc` and `./run_all_corners.sh mine src/sdc/my_period8p25.sdc`
+</details>
+
+<details>
+<summary>Step 5 deep dive and failing-endpoint count</summary>
+
+`step5_deepdive.tcl`
+```tcl
+read_liberty timing_libs/sky130_fd_sc_hd__ff_100C_1v95.lib
+read_liberty sta_libs/avsdpll.lib
+read_liberty sta_libs/avsddac.lib
+read_verilog output/synth/vsdbabysoc.synth.v
+link_design vsdbabysoc
+read_sdc src/sdc/my_period8p25.sdc
+report_checks -path_delay max -fields {slew cap input_pins fanout} -digits 4 > sta_output/mine/step5_setup_ff_100C_1v95.txt
+report_checks -path_delay min -fields {slew cap input_pins fanout} -digits 4 > sta_output/mine/step5_hold_ff_100C_1v95.txt
+```
+
+`count_fail.tcl`
+```tcl
+read_liberty timing_libs/sky130_fd_sc_hd__ff_100C_1v95.lib
+read_liberty sta_libs/avsdpll.lib
+read_liberty sta_libs/avsddac.lib
+read_verilog output/synth/vsdbabysoc.synth.v
+link_design vsdbabysoc
+read_sdc $::env(SDC)
+report_checks -path_delay max -group_count 100000 -endpoint_count 1 -slack_max 0 -format end > $::env(OUTF)
+```
+Count: `grep -c "(VIOLATED)" sta_output/mine/fail_ff.txt`
+</details>
+
+<details>
+<summary>Plotting script (<code>plot_graphs.py</code>)</summary>
+
+```python
+import csv, os
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+def load(path):
+    with open(path) as f:
+        return list(csv.DictReader(f))
+
+ref  = load("sta_output/ref/summary.csv")
+mine = load("sta_output/mine/summary.csv")
+corners = [r["corner"] for r in ref]
+x = list(range(len(corners)))
+os.makedirs("graphs", exist_ok=True)
+
+for key, title in [("worst_setup", "Worst Setup Slack"),
+                   ("worst_hold",  "Worst Hold Slack"),
+                   ("wns", "WNS"),
+                   ("tns", "TNS")]:
+    plt.figure(figsize=(11, 5))
+    plt.plot(x, [float(r[key]) for r in ref],  "o-", label="Reference (10 ns, no uncertainty)")
+    plt.plot(x, [float(r[key]) for r in mine], "s-", label="Mine (8.25 ns, setup 0.40 / hold 0.10)")
+    plt.xticks(x, corners, rotation=60, ha="right")
+    plt.ylabel("ns")
+    plt.title(title + " vs corner")
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("graphs/%s.png" % key, dpi=150)
+    plt.close()
+```
+</details>
+
+<details>
+<summary>Setup of libraries</summary>
+
+```bash
+# 13 PDK corner libraries (about 165 MB, not stored in this repo)
+mkdir -p timing_libs && cd timing_libs
+for c in tt_025C_1v80 ff_100C_1v65 ff_100C_1v95 ff_n40C_1v56 ff_n40C_1v65 ff_n40C_1v76 \
+         ss_100C_1v40 ss_100C_1v60 ss_n40C_1v28 ss_n40C_1v35 ss_n40C_1v40 ss_n40C_1v44 ss_n40C_1v76; do
+  curl -L -O -C - "https://raw.githubusercontent.com/efabless/skywater-pdk-libs-sky130_fd_sc_hd/master/timing/sky130_fd_sc_hd__$c.lib"
+done
+cd ..
+
+# cleaned PLL/DAC libraries for OpenSTA 2.3.1
+mkdir -p sta_libs
+cp src/lib/avsdpll.lib src/lib/avsddac.lib sta_libs/
+sed -i '/^[[:space:]]*\/\//d' sta_libs/avsdpll.lib
+```
+</details>
